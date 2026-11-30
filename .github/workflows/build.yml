@@ -22,7 +22,6 @@ jobs:
       build_needed: ${{ steps.version.outputs.build_needed }}
       upstream_tag: ${{ steps.version.outputs.upstream_tag }}
       source_sha: ${{ steps.version.outputs.source_sha }}
-      deps_sha: ${{ steps.version.outputs.deps_sha }}
       release_tag: ${{ steps.version.outputs.release_tag }}
     steps:
       - name: 判断是否需要编译
@@ -52,7 +51,6 @@ jobs:
             }
 
             const expectedAssets = [
-              `xmrig-${tag}-windows-x64-no-donate.zip`,
               `xmrig-${tag}-linux-x64-no-donate.tar.gz`,
               `xmrig-${tag}-patched-source.zip`,
               'SHA256SUMS.txt'
@@ -74,28 +72,22 @@ jobs:
               return;
             }
 
-            // 固定源码与依赖的提交，避免检查后分支变化影响本次构建。
+            // 固定源码的提交，避免检查后分支变化影响本次构建。
             const source = await github.rest.repos.getCommit({
               ...upstream, ref: tag
             });
-            const depsRepo = { owner: 'xmrig', repo: 'xmrig-deps' };
-            const depsInfo = await github.rest.repos.get(depsRepo);
-            const deps = await github.rest.repos.getCommit({
-              ...depsRepo, ref: depsInfo.data.default_branch
-            });
             core.setOutput('source_sha', source.data.sha);
-            core.setOutput('deps_sha', deps.data.sha);
             core.setOutput('build_needed', 'true');
             await core.summary
               .addHeading('版本检查')
-              .addRaw(`发现待构建版本 ${tag}，开始编译 Windows x64 和 Linux x64。`)
+              .addRaw(`发现待构建版本 ${tag}，开始编译 Linux x64。`)
               .write();
 
-  build:
-    name: 编译 Windows x64
+  build_linux:
+    name: 编译 Linux x64
     needs: check
     if: needs.check.outputs.build_needed == 'true'
-    runs-on: windows-2022
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     defaults:
       run:
@@ -103,8 +95,6 @@ jobs:
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
       UPSTREAM_SHA: ${{ needs.check.outputs.source_sha }}
-      DEPS_SHA: ${{ needs.check.outputs.deps_sha }}
-      RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
       WORKFLOW_SHA: ${{ github.sha }}
     steps:
       - name: 获取本次工作流
@@ -122,16 +112,7 @@ jobs:
           path: source
           persist-credentials: false
 
-      - name: 获取官方编译依赖
-        uses: actions/checkout@v7
-        with:
-          repository: xmrig/xmrig-deps
-          ref: ${{ needs.check.outputs.deps_sha }}
-          path: deps
-          persist-credentials: false
-
-      - &disable_donate
-        name: 关闭捐赠并检查修改结果
+      - name: 关闭捐赠并检查修改结果
         run: |
           $ErrorActionPreference = 'Stop'
           $path = Join-Path $env:GITHUB_WORKSPACE 'source/src/donate.h'
@@ -153,127 +134,6 @@ jobs:
           $config['donate-over-proxy'] = 0
           $config | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $configPath -Encoding utf8
           Write-Host '已确认两个捐赠常量和示例配置中的捐赠比例为 0。'
-
-      - name: 配置 Visual Studio 2022 编译
-        run: |
-          cmake -S source -B build -G "Visual Studio 17 2022" -A x64 "-DXMRIG_DEPS=$env:GITHUB_WORKSPACE/deps/msvc2022/x64"
-          if ($LASTEXITCODE -ne 0) { throw 'CMake 配置失败。' }
-
-      - name: 编译 Release 程序
-        run: |
-          cmake --build build --config Release --parallel 2
-          if ($LASTEXITCODE -ne 0) { throw 'XMRig 编译失败。' }
-
-      - name: 检查程序是否能够启动
-        run: |
-          & "$env:GITHUB_WORKSPACE/build/Release/xmrig.exe" --version
-          if ($LASTEXITCODE -ne 0) { throw 'XMRig 版本检查失败。' }
-
-      - name: 打包程序和修改后的源码
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $binaryName = "xmrig-$env:UPSTREAM_TAG-windows-x64-no-donate"
-          $sourceName = "xmrig-$env:UPSTREAM_TAG-patched-source"
-          $package = Join-Path $env:GITHUB_WORKSPACE "package/$binaryName"
-          $sourcePackage = Join-Path $env:GITHUB_WORKSPACE "source-package/$sourceName"
-          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
-          New-Item -ItemType Directory -Path $package, $sourcePackage, $dist -Force | Out-Null
-          Copy-Item -LiteralPath 'build/Release/xmrig.exe' -Destination $package
-          Copy-Item -LiteralPath 'source/LICENSE' -Destination $package
-
-          # 下载包的示例矿池默认关闭，实际使用时填写自己的矿池与钱包。
-          $config = Get-Content -LiteralPath 'source/src/config.json' -Raw | ConvertFrom-Json -AsHashtable
-          foreach ($pool in $config['pools']) {
-            $pool['url'] = 'YOUR_POOL_HOST:PORT'
-            $pool['user'] = 'YOUR_WALLET_ADDRESS'
-            $pool['enabled'] = $false
-          }
-          $config | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath "$package/config.json" -Encoding utf8
-          $driver = 'source/bin/WinRing0/WinRing0x64.sys'
-          if (Test-Path -LiteralPath $driver) {
-            Copy-Item -LiteralPath $driver -Destination $package
-            Copy-Item -LiteralPath 'source/bin/WinRing0/LICENSE' -Destination "$package/WinRing0-LICENSE"
-          }
-          $manifest = [ordered]@{
-            upstream_repository = 'xmrig/xmrig'
-            upstream_tag = $env:UPSTREAM_TAG
-            upstream_commit = $env:UPSTREAM_SHA
-            dependencies_repository = 'xmrig/xmrig-deps'
-            dependencies_commit = $env:DEPS_SHA
-            workflow_repository = $env:GITHUB_REPOSITORY
-            workflow_commit = $env:WORKFLOW_SHA
-            run_url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
-            donate_default = 0
-            donate_minimum = 0
-          }
-          $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath "$package/BUILD-INFO.json" -Encoding utf8
-          @(
-            '本程序基于 XMRig 官方正式版本构建，默认捐赠比例和最低捐赠比例均为 0。'
-            '示例 config.json 的矿池默认关闭，请填写矿池、钱包并将 enabled 改为 true。'
-            '沿用原配置时，请将 donate-level 改为 0；启动参数也不要指定非零捐赠比例。'
-            '对应源码请下载同一 Release 中的 patched-source.zip 附件。'
-          ) | Set-Content -LiteralPath "$package/使用说明.txt" -Encoding utf8
-
-          $trackedFiles = @(git -C source ls-files)
-          if ($LASTEXITCODE -ne 0) { throw '获取源码文件列表失败。' }
-          foreach ($relative in $trackedFiles) {
-            $from = Join-Path "$env:GITHUB_WORKSPACE/source" $relative
-            $to = Join-Path $sourcePackage $relative
-            if (-not (Test-Path -LiteralPath $from -PathType Leaf)) {
-              throw "源码文件无法打包：$relative"
-            }
-            New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force | Out-Null
-            Copy-Item -LiteralPath $from -Destination $to
-          }
-          Copy-Item -LiteralPath "$package/BUILD-INFO.json" -Destination $sourcePackage
-          Copy-Item -LiteralPath 'automation/.github/workflows/build.yml' -Destination "$sourcePackage/BUILD-WORKFLOW.yml"
-          @(
-            '源码已将 src/donate.h 中的两个捐赠常量改为 0。'
-            'src/config.json 中的 donate-level 和 donate-over-proxy 已改为 0。'
-            'Windows x64 构建命令与官方依赖提交见 BUILD-WORKFLOW.yml 和 BUILD-INFO.json。'
-            '依赖仓库： https://github.com/xmrig/xmrig-deps'
-            'cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DXMRIG_DEPS=C:/xmrig-deps/msvc2022/x64'
-            'cmake --build build --config Release'
-            'Linux x64 使用 Ubuntu 22.04，先安装 build-essential、cmake、automake、libtool、autoconf。'
-            'Linux 依赖构建：先执行 chmod +x scripts/*.sh，再进入 scripts 目录执行 ./build_deps.sh，完成后返回源码根目录。'
-            'Linux 主程序构建：cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC=OFF -DXMRIG_DEPS=绝对路径/scripts/deps'
-            'cmake --build build --parallel 2'
-          ) | Set-Content -LiteralPath "$sourcePackage/构建说明.txt" -Encoding utf8
-          Compress-Archive -Path $package -DestinationPath "$dist/$binaryName.zip" -CompressionLevel Optimal
-          Compress-Archive -Path $sourcePackage -DestinationPath "$dist/$sourceName.zip" -CompressionLevel Optimal
-
-      - name: 上传 Windows 构建结果
-        uses: actions/upload-artifact@v7
-        with:
-          name: xmrig-windows-dist
-          path: dist/*.zip
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
-  build_linux:
-    name: 编译 Linux x64
-    needs: check
-    if: needs.check.outputs.build_needed == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
-      UPSTREAM_SHA: ${{ needs.check.outputs.source_sha }}
-      WORKFLOW_SHA: ${{ github.sha }}
-    steps:
-      - name: 获取官方正式版源码
-        uses: actions/checkout@v7
-        with:
-          repository: xmrig/xmrig
-          ref: ${{ needs.check.outputs.source_sha }}
-          path: source
-          persist-credentials: false
-
-      - *disable_donate
 
       - name: 安装 Linux 构建工具
         shell: bash
@@ -320,7 +180,9 @@ jobs:
           $binaryName = "xmrig-$env:UPSTREAM_TAG-linux-x64-no-donate"
           $package = Join-Path $env:GITHUB_WORKSPACE "package/$binaryName"
           $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
-          New-Item -ItemType Directory -Path $package, $dist -Force | Out-Null
+          $sourceName = "xmrig-$env:UPSTREAM_TAG-patched-source"
+          $sourcePackage = Join-Path $env:GITHUB_WORKSPACE "source-package/$sourceName"
+          New-Item -ItemType Directory -Path $package, $sourcePackage, $dist -Force | Out-Null
           Copy-Item -LiteralPath 'build/xmrig' -Destination $package
           Copy-Item -LiteralPath 'source/LICENSE' -Destination $package
           Copy-Item -LiteralPath 'build/RUNTIME-LIBRARIES.txt' -Destination $package
@@ -359,20 +221,45 @@ jobs:
           tar -czf "$dist/$binaryName.tar.gz" -C (Split-Path -Parent $package) $binaryName
           if ($LASTEXITCODE -ne 0) { throw '打包 Linux 程序失败。' }
 
+          $trackedFiles = @(git -C source ls-files)
+          if ($LASTEXITCODE -ne 0) { throw '获取源码文件列表失败。' }
+          foreach ($relative in $trackedFiles) {
+            $from = Join-Path "$env:GITHUB_WORKSPACE/source" $relative
+            $to = Join-Path $sourcePackage $relative
+            if (-not (Test-Path -LiteralPath $from -PathType Leaf)) {
+              throw "源码文件无法打包：$relative"
+            }
+            New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force | Out-Null
+            Copy-Item -LiteralPath $from -Destination $to
+          }
+          Copy-Item -LiteralPath "$package/BUILD-INFO.json" -Destination $sourcePackage
+          Copy-Item -LiteralPath 'automation/.github/workflows/build.yml' -Destination "$sourcePackage/BUILD-WORKFLOW.yml"
+          @(
+            '源码已将 src/donate.h 中的两个捐赠常量改为 0。'
+            'src/config.json 中的 donate-level 和 donate-over-proxy 已改为 0。'
+            'Linux x64 使用 Ubuntu 22.04，先安装 build-essential、cmake、automake、libtool、autoconf。'
+            'Linux 依赖构建：先执行 chmod +x scripts/*.sh，再进入 scripts 目录执行 ./build_deps.sh，完成后返回源码根目录。'
+            'Linux 主程序构建：cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC=OFF -DXMRIG_DEPS=绝对路径/scripts/deps'
+            'cmake --build build --parallel 2'
+          ) | Set-Content -LiteralPath "$sourcePackage/构建说明.txt" -Encoding utf8
+          Compress-Archive -Path $sourcePackage -DestinationPath "$dist/$sourceName.zip" -CompressionLevel Optimal
+
       - name: 上传 Linux 构建结果
         uses: actions/upload-artifact@v7
         with:
           name: xmrig-linux-dist
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*-patched-source.zip
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
 
   publish:
-    name: 发布双平台版本
-    needs: [check, build, build_linux]
+    name: 发布 Linux 版本
+    needs: [check, build_linux]
     if: needs.check.outputs.build_needed == 'true'
-    runs-on: windows-2022
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
     permissions:
       contents: write
@@ -383,33 +270,25 @@ jobs:
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
       UPSTREAM_SHA: ${{ needs.check.outputs.source_sha }}
-      DEPS_SHA: ${{ needs.check.outputs.deps_sha }}
       RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
       WORKFLOW_SHA: ${{ github.sha }}
     steps:
-      - name: 下载 Windows 构建结果
-        uses: actions/download-artifact@v8
-        with:
-          name: xmrig-windows-dist
-          path: dist
-
       - name: 下载 Linux 构建结果
         uses: actions/download-artifact@v8
         with:
           name: xmrig-linux-dist
           path: dist
 
-      - name: 检查双平台附件并生成校验值
+      - name: 检查 Linux 附件并生成校验值
         run: |
           $ErrorActionPreference = 'Stop'
           $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
           $expected = @(
-            "xmrig-$env:UPSTREAM_TAG-windows-x64-no-donate.zip"
             "xmrig-$env:UPSTREAM_TAG-linux-x64-no-donate.tar.gz"
             "xmrig-$env:UPSTREAM_TAG-patched-source.zip"
           )
           $archives = @(Get-ChildItem -LiteralPath $dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' })
-          if ($archives.Count -ne $expected.Count) { throw '下载的双平台附件数量不正确。' }
+          if ($archives.Count -ne $expected.Count) { throw '下载的 Linux 附件数量不正确。' }
           foreach ($name in $expected) {
             $path = Join-Path $dist $name
             if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
@@ -421,16 +300,15 @@ jobs:
             "$hash  $($_.Name)"
           } | Set-Content -LiteralPath "$dist/SHA256SUMS.txt" -Encoding utf8
           @(
-            "基于官方正式版本 $env:UPSTREAM_TAG 构建的 Windows x64 和 Linux x64 自编译程序。"
+            "基于官方正式版本 $env:UPSTREAM_TAG 构建的 Linux x64 自编译程序。"
             ''
             '- 默认捐赠比例和最低捐赠比例均为 0。'
-            '- Windows 程序为 zip 包；Linux 程序为 tar.gz 包，保留执行权限。'
+            '- Linux 程序为 tar.gz 包，保留执行权限。'
             '- Linux 构建环境为 Ubuntu 22.04 x64，运行库要求记录在程序包中。'
             '- Linux 程序依赖 glibc，不适用于直接在 Alpine/musl 环境运行。'
             '- 配套源码请使用 patched-source.zip 附件，其中包含实际修改后的源码。'
             '- 页面自动生成的 Source code 链接指向工作流仓库快照，请使用上述源码附件复现构建。'
             "- 官方源码提交：$env:UPSTREAM_SHA"
-            "- Windows 官方依赖提交：$env:DEPS_SHA"
             '- Linux 依赖使用该正式版本自带的 scripts/build_deps.sh 构建。'
             "- 构建记录：$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
             '- 沿用原来的配置时，请将 donate-level 改为 0。'
@@ -469,7 +347,7 @@ jobs:
             $request = @{
               tag_name = $env:RELEASE_TAG
               target_commitish = $env:WORKFLOW_SHA
-              name = "XMRig $env:UPSTREAM_TAG Windows/Linux x64 无捐赠版"
+              name = "XMRig $env:UPSTREAM_TAG Linux x64 无捐赠版"
               body = Get-Content -LiteralPath "$env:GITHUB_WORKSPACE/release-notes.md" -Raw
               draft = $true
               prerelease = $false
